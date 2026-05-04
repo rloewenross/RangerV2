@@ -1,0 +1,53 @@
+#cloud-config
+write_files:
+- content: |
+    #!/usr/sbin/nft -f
+    
+    flush ruleset
+    
+    table inet nat {
+      chain prerouting {
+        type nat hook prerouting priority -100;
+      }
+      chain postrouting {
+        type nat hook postrouting priority 100;
+        oifname ens18 masquerade;
+      }
+    }
+    
+    table inet filter {
+      chain input {
+        type filter hook input priority filter;
+        ct state vmap { established: accept, related: accept, invalid: drop };
+        iifname ens19 accept;
+      }
+      chain forward {
+        type filter hook forward priority filter;
+        ct state vmap { established: accept, related: accept, invalid: drop };
+        iifname ens19 accept;
+      }
+      chain output {
+        type filter hook output priority filter
+      }
+    }
+  path: '/etc/nftables.conf'
+  permissions: '0755'
+- content: |
+    interface=ens19
+    dhcp-range=192.168.0.2,192.168.0.254,255.255.255.0,12h
+  path: '/etc/dnsmasq.conf'
+  permissions: '0644'
+- content: |
+    net.ipv4.ip_forward = 1
+  path: '/etc/sysctl.d/forward.conf'
+  permissions: '0644'
+
+runcmd:
+- systemctl disable --now systemd-resolved
+- rm /etc/resolv.conf
+- echo "nameserver 9.9.9.9" >/etc/resolv.conf
+- apt update
+- yes '' | apt install nftables dnsmasq -y
+- systemctl enable --now nftables
+- systemctl enable --now dnsmasq
+- sysctl --system
