@@ -26,6 +26,8 @@ from schema import Schema
 import argparse
 from proxmoxer import ProxmoxAPI
 
+version = "1.0.0"
+
 random.seed(time.time_ns())
 
 def get_random_proxmox_mac():
@@ -251,6 +253,8 @@ if __name__ == "__main__":
     parser.add_argument('--insecuretls', action='store_true')
 
     subcommands = parser.add_subparsers(dest='command', required=True)
+
+    version_command = subcommands.add_parser('version')
     
     proxmox_version_commmand = subcommands.add_parser('proxmox_version')
 
@@ -298,6 +302,8 @@ if __name__ == "__main__":
     pve = ProxmoxAPI(config['url'], user=config['user'], token_name=config['api_token_id'], token_value=config['api_token'], verify_ssl=verify_ssl)
 
     match args.command:
+        case 'version':
+            print("RangerV2 version: " + version)
         case 'proxmox_version':
             print(pve.version.get())
         case 'deploy_range':
