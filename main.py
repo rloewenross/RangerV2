@@ -44,33 +44,21 @@ def wait_for_vm_creation(pve, vmid):
         raise TimeoutError("timed out waiting for vm {} to be created".format(vmid))
     return
 
-def create_routers(pve, nodes, template, user, wlan_bridge):
+def node_to_zone(node):
+    normalized_name = node.replace("-", "0").replace("_", "0")
+    return "rngr{}{}".format(normalized_name[:2], normalized_name[-2:])
+
+def create_sdns(pve, nodes):
     for node in nodes:
-        pve.nodes(node).network.post(iface="ranger", type="bridge", autostart=1)
-        pve.nodes(node).network.put()
+        pve.cluster.sdn.zones.post(
+            type="simple",
+            zone=node_to_zone(node),
+            nodes=node,
+            ipam="pve",
+            dhcp="dnsmasq",
+        )
 
-        template_node, template_vmid = name_to_node_and_vmid(pve, template)
-        newid = get_free_vmid(pve)
-        vm_name = 'ranger-router-' + node
-        pve.nodes(template_node).qemu(template_vmid).clone.post(newid=newid, target=node, name=vm_name)
-
-        wait_for_vm_creation(pve, newid)
-        router = pve.nodes(node).qemu(newid)
-
-        net0 = "virtio={},bridge={}".format(get_random_proxmox_mac(), wlan_bridge)
-        net1 = "virtio={},bridge=ranger".format(get_random_proxmox_mac())
-        router.config.post(
-                ide1="local:cloudinit",
-                cicustom="network=local:snippets/per-node-router-network-config.yaml,user=local:snippets/per-node-router-user-data.yaml",
-                net0=net0,
-                net1=net1,
-                onboot=1,
-            )
-        router.cloudinit.put()
-        
-        router.status.start.post()
-        
-        print(f"deployed router on {node}")
+    pve.cluster.sdn.put()
 
 def get_free_vmid(pve):
     vmids = [ vm['vmid'] for vm in pve.cluster.resources.get(type="vm") ]
@@ -95,16 +83,29 @@ def name_to_node_and_vmid(pve, name):
         raise LookupError("vm template not found")
     return node, vmid
 
-def get_free_ranger_bridge_id(pve, node):
-    bridges = [ bridge['iface'] for bridge in pve.nodes(node).network.get(type="bridge") ]
-    bridges = [ b for b in filter(lambda x: x.startswith('range'), bridges) ] # filters can't be looped over multiple times so it has to be turned into an array
-    
+def get_free_ranger_vnet(pve, node):
+    vnets = [ vnet['vnet'] for vnet in filter(lambda x: x['zone'] == node_to_zone(node) if 'zone' in x else False, pve.cluster.sdn.vnets.get()) ]
+
     i = 0
     while True:
-        free_id = "range{:05d}".format(i)
-        if free_id not in bridges:
-            return free_id
+        free_vnet = "rng{:05d}".format(i)
+        if free_vnet not in vnets:
+            return free_vnet
         i += 1
+
+def get_free_ranger_subnet(pve, node):
+    vnets = [ vnet['vnet'] for vnet in filter(lambda x: x['zone'] == node_to_zone(node) if 'zone' in x else False, pve.cluster.sdn.vnets.get()) ]
+    subnet_ips = []
+    for vnet in vnets:
+        subnets = pve.cluster.sdn.vnets(vnet).subnets.get()
+        for subnet in subnets:
+            subnet_ips.append(subnet['network'])
+
+    for second_octet in range(0, 255):
+        for third_octet in range(0, 255):
+            new_subnet_ip = f"10.{second_octet}.{third_octet}.0"
+            if new_subnet_ip not in subnet_ips:
+                return new_subnet_ip
 
 def deploy_range(pve, rangefile, user, node, router_template):
     with open(rangefile, "r") as f:
@@ -128,33 +129,24 @@ def deploy_range(pve, rangefile, user, node, router_template):
 
     tag = user.partition("@")[0] + '-' + config['range_name']
 
-    range_bridge_id = get_free_ranger_bridge_id(pve, node)
-    comment = "RANGE {}".format(user.partition("@")[0] + '-' + config['range_name'])
-    pve.nodes(node).network.post(iface=range_bridge_id, type="bridge", autostart=1, comments=comment)
-    pve.nodes(node).network.put()
-    
-    print(f"created \"{range_bridge_id}\" on node \"{node}\"")
+    range_vnet = get_free_ranger_vnet(pve, node)
+    range_vnet_alias = "ranger_{}_{}".format(user.partition("@")[0], config['range_name'])
+    pve.cluster.sdn.vnets.post(vnet=range_vnet, zone=node_to_zone(node), alias=range_vnet_alias)
+    range_subnet_ip = get_free_ranger_subnet(pve, node);
+    range_subnet_ip_3_octets = ".".join(range_subnet_ip.split(".")[:3])
+    range_gateway_ip = range_subnet_ip_3_octets + ".1"
+    range_dhcp_start = range_subnet_ip_3_octets + ".20"
+    range_dhcp_end = range_subnet_ip_3_octets + ".254"
+    pve.cluster.sdn.vnets(range_vnet).subnets.post(**{
+        "subnet": "{}/24".format(range_subnet_ip),
+        "type": "subnet",
+        "gateway": range_gateway_ip,
+        "dhcp-range": f"start-address={range_dhcp_start},end-address={range_dhcp_end}",
+        "snat": 1,
+    })
+    pve.cluster.sdn.put()
 
-    router_template_node, router_template_vmid = name_to_node_and_vmid(pve, router_template)
-    router_newid = get_free_vmid(pve)
-    router_vm_name = user.partition("@")[0] + '-' + config['range_name'] + '-router'
-    pve.nodes(router_template_node).qemu(router_template_vmid).clone.post(newid=router_newid, target=node, name=router_vm_name)
-    wait_for_vm_creation(pve, router_newid)
-    router = pve.nodes(node).qemu(router_newid)
-    net0 = "virtio={},bridge=ranger".format(get_random_proxmox_mac())
-    net1 = "virtio={},bridge={}".format(get_random_proxmox_mac(), range_bridge_id)
-    router.config.post(
-            ide1="local:cloudinit",
-            cicustom="network=local:snippets/per-range-router-network-config.yaml,user=local:snippets/per-range-router-user-data.yaml",
-            net0=net0,
-            net1=net1,
-            onboot=1,
-            tags=tag,
-        )
-    router.cloudinit.put()
-    router.status.start.post()
-
-    print(f"deployed \"{router_vm_name}\" with id {router_newid} on node \"{node}\"")
+    print(f"created \"{range_vnet}\" on node \"{node}\"")
 
     for vm_config in config['vms']:
         template_node, template_vmid = name_to_node_and_vmid(pve, vm_config['template_name'])
@@ -164,7 +156,7 @@ def deploy_range(pve, rangefile, user, node, router_template):
         wait_for_vm_creation(pve, newid)
         
         vm = pve.nodes(node).qemu(newid)
-        vm.config.post(tags=tag, memory=vm_config['ram'], cores=vm_config['cores'], net0="virtio={},bridge={}".format(get_random_proxmox_mac(), range_bridge_id))
+        vm.config.post(tags=tag, memory=vm_config['ram'], cores=vm_config['cores'], net0="virtio={},bridge={}".format(get_random_proxmox_mac(), range_vnet))
         
         pve.access.acl.put(path="/vms/{}".format(newid), roles="PVEVMUser", users=user)
 
@@ -198,14 +190,16 @@ def retire_range(pve, rangefile, user):
     if node == None:
         raise LookupError("can't find range")
 
-    bridges = [ (net['iface'], net['comments'] if 'comments' in net else None) for net in pve.nodes(node).network.get(type="bridge") ]
-    comment = "RANGE " + user.partition("@")[0] + '-' + config['range_name'] + '\n'
-    for bridge in bridges:
-        if comment == bridge[1]:
-            pve.nodes(node).network(bridge[0]).delete()
-            print("deleted bridge \"{}\"".format(bridge[0]))
-    pve.nodes(node).network.put()
-    
+    vnets = [ (vnet['vnet'], vnet['alias'] if 'alias' in vnet else None) for vnet in pve.cluster.sdn.vnets.get() ]
+    for vnet in vnets:
+        if vnet[1] != None and vnet[1] == "ranger_{}_{}".format(user.partition("@")[0], config['range_name']):
+            for ip in [ ip['ip'] for ip in filter(lambda x: x['vnet'] == vnet[0], pve.cluster.sdn.ipams.pve.status.get()) ]:
+                pve.cluster.sdn.vnets(vnet[0]).ips.delete(zone=node_to_zone(node), ip=ip)
+            for subnet in [ subnet['subnet'] for subnet in pve.cluster.sdn.vnets(vnet[0]).subnets.get() ]:
+                pve.cluster.sdn.vnets(vnet[0]).subnets(subnet).delete()
+            pve.cluster.sdn.vnets(vnet[0]).delete()
+    pve.cluster.sdn.put()
+
 def create_users(pve, userlist):
     users_csv = []
     with open(userlist, "r") as f:
@@ -267,7 +261,7 @@ if __name__ == "__main__":
     retire_range_command.add_argument('--rangefile', '-r', required=True)
     retire_range_command.add_argument('--user', '-u', required=True)
 
-    create_routers_command = subcommands.add_parser('create_routers')
+    create_sdns_command = subcommands.add_parser('create_sdns')
     
     create_users_command = subcommands.add_parser('create_users')
     create_users_command.add_argument('--userlist', '-l', required=True)
@@ -306,12 +300,12 @@ if __name__ == "__main__":
             print("RangerV2 version: " + version)
         case 'proxmox_version':
             print(pve.version.get())
+        case 'create_sdns':
+            create_sdns(pve, config['nodes'])
         case 'deploy_range':
             deploy_range(pve, args.rangefile, args.user, args.node, config['debian_router_template'])
         case 'retire_range':
             retire_range(pve, args.rangefile, args.user)
-        case 'create_routers':
-            create_routers(pve, config['nodes'], config['debian_router_template'], config['user'], config['wlan_bridge'])
         case 'create_users':
             create_users(pve, args.userlist)
         case 'deploy_range_userlist':
