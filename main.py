@@ -288,7 +288,6 @@ if __name__ == "__main__":
         'api_token_id': str,
         'api_token': str,
         'nodes': [str],
-        'wlan_bridge': str,
         'debian_router_template': str,
     })
     config = config_schema.validate(config)

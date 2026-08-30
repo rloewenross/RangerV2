@@ -26,7 +26,6 @@ user: "<user>@<realm>"
 api_token_id: "<token name>"
 api_token: "<api token>"
 nodes: ["node1", "node2", ...]
-wlan_bridge: <bridge with internet access>
 debian_router_template: <debian template name>
 ```
 
